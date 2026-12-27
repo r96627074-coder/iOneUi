@@ -164,52 +164,68 @@ public final class OneUiHomeHooks implements Choreographer.FrameCallback {
         if (controllerHooked || cls == null) {
             return;
         }
-        for (Method m : cls.getDeclaredMethods()) {
-            Class<?>[] paramTypes = m.getParameterTypes();
-            if (paramTypes.length == 3
-                    && paramTypes[0] == View.class
-                    && paramTypes[1] == Long.TYPE
-                    && paramTypes[2] == Long.TYPE) {
-                XposedBridge.hookMethod(
-                        m,
-                        SafeHook.before("playSpringUnlockAnimation", param -> {
-                            ModulePrefs.watchRemote();
-                            INSTANCE.loadSettings();
-                            if (!ModulePrefs.isModuleEnabled() || !INSTANCE.enabled) {
-                                return;
-                            }
-                            View rootView = (View) param.args[0];
-                            if (rootView == null) {
-                                return;
-                            }
-                            long startDelayMs = (Long) param.args[2];
-                            param.args[0] = new View(rootView.getContext());
-                            INSTANCE.startUnlockAnimation(rootView, startDelayMs);
-                        }));
-                controllerHooked = true;
-                XLog.i("Hooked One UI Home unlock animation method: "
-                        + cls.getName()
-                        + "#"
-                        + m.getName());
-                break;
+        // The unlock method can live on the class or on a parent, so search the whole
+        // superclass chain. Log every unlock-related method so the log shows exactly
+        // what this launcher build exposes.
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (m.getName().toLowerCase().contains("unlock")) {
+                    XLog.i("Unlock candidate: " + c.getName() + "#" + m.getName()
+                            + java.util.Arrays.toString(m.getParameterTypes()));
+                }
             }
         }
+        for (Class<?> c = cls; c != null && c != Object.class && !controllerHooked; c = c.getSuperclass()) {
+            hookSpringVariant(c);
+        }
+        for (Class<?> c = cls; c != null && c != Object.class && !controllerHooked; c = c.getSuperclass()) {
+            hookBooleanVariant(c);
+        }
         if (!controllerHooked) {
-            hookUnlockBooleanVariant(cls);
+            XLog.i("No unlock animation method found on " + cls.getName());
         }
     }
 
-    // Launcher builds that expose playUnlockAnimation(boolean, long, long) instead of
-    // playSpringUnlockAnimation(View, long, long). The boolean is the user-unlocked flag,
-    // so the fly-in only plays after an actual unlock.
-    private static void hookUnlockBooleanVariant(Class<?> cls) {
+    // playSpringUnlockAnimation(View, long, long): swap the stock view for a dummy and
+    // run our fly-in instead.
+    private static void hookSpringVariant(Class<?> cls) {
         for (Method m : cls.getDeclaredMethods()) {
-            Class<?>[] paramTypes = m.getParameterTypes();
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length != 3 || p[0] != View.class || p[1] != Long.TYPE || p[2] != Long.TYPE) {
+                continue;
+            }
+            XposedBridge.hookMethod(
+                    m,
+                    SafeHook.before("playSpringUnlockAnimation", param -> {
+                        ModulePrefs.watchRemote();
+                        INSTANCE.loadSettings();
+                        if (!ModulePrefs.isModuleEnabled() || !INSTANCE.enabled) {
+                            return;
+                        }
+                        View rootView = (View) param.args[0];
+                        if (rootView == null) {
+                            return;
+                        }
+                        long startDelayMs = (Long) param.args[2];
+                        param.args[0] = new View(rootView.getContext());
+                        INSTANCE.startUnlockAnimation(rootView, startDelayMs);
+                    }));
+            controllerHooked = true;
+            XLog.i("Hooked One UI Home unlock method (spring variant): " + cls.getName() + "#" + m.getName());
+            return;
+        }
+    }
+
+    // playUnlockAnimation(boolean, long, long): only real unlocks (flag true) play the
+    // fly-in. The stock animation is skipped so the two do not run on top of each other.
+    private static void hookBooleanVariant(Class<?> cls) {
+        for (Method m : cls.getDeclaredMethods()) {
+            Class<?>[] p = m.getParameterTypes();
             if (!m.getName().equals("playUnlockAnimation")
-                    || paramTypes.length != 3
-                    || paramTypes[0] != Boolean.TYPE
-                    || paramTypes[1] != Long.TYPE
-                    || paramTypes[2] != Long.TYPE) {
+                    || p.length != 3
+                    || p[0] != Boolean.TYPE
+                    || p[1] != Long.TYPE
+                    || p[2] != Long.TYPE) {
                 continue;
             }
             XposedBridge.hookMethod(
@@ -223,16 +239,13 @@ public final class OneUiHomeHooks implements Choreographer.FrameCallback {
                         if (!(Boolean) param.args[0]) {
                             return;
                         }
+                        param.setResult(null);
                         INSTANCE.scheduleUnlockFromForeground((Long) param.args[2]);
                     }));
             controllerHooked = true;
-            XLog.i("Hooked One UI Home unlock method (boolean variant): "
-                    + cls.getName()
-                    + "#"
-                    + m.getName());
+            XLog.i("Hooked One UI Home unlock method (boolean variant): " + cls.getName() + "#" + m.getName());
             return;
         }
-        XLog.i("No unlock animation method found on " + cls.getName());
     }
 
     private void scheduleUnlockFromForeground(final long startDelayMs) {
