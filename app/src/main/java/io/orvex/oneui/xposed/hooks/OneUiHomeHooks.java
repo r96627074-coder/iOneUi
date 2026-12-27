@@ -23,9 +23,12 @@
  */
 package io.orvex.oneui.xposed.hooks;
 
+import android.app.Activity;
 import android.appwidget.AppWidgetHostView;
 import android.graphics.Matrix;
 import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Choreographer;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,6 +40,7 @@ import io.orvex.oneui.xposed.SafeHook;
 import io.orvex.oneui.xposed.XLog;
 import io.orvex.oneui.xposed.util.FramePacer;
 import io.orvex.oneui.xposed.util.FramePacingPolicy;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -191,7 +195,101 @@ public final class OneUiHomeHooks implements Choreographer.FrameCallback {
             }
         }
         if (!controllerHooked) {
-            XLog.i("No (View, long, long) unlock method found on " + cls.getName());
+            hookUnlockBooleanVariant(cls);
+        }
+    }
+
+    // Launcher builds that expose playUnlockAnimation(boolean, long, long) instead of
+    // playSpringUnlockAnimation(View, long, long). The boolean is the user-unlocked flag,
+    // so the fly-in only plays after an actual unlock.
+    private static void hookUnlockBooleanVariant(Class<?> cls) {
+        for (Method m : cls.getDeclaredMethods()) {
+            Class<?>[] paramTypes = m.getParameterTypes();
+            if (!m.getName().equals("playUnlockAnimation")
+                    || paramTypes.length != 3
+                    || paramTypes[0] != Boolean.TYPE
+                    || paramTypes[1] != Long.TYPE
+                    || paramTypes[2] != Long.TYPE) {
+                continue;
+            }
+            XposedBridge.hookMethod(
+                    m,
+                    SafeHook.before("playUnlockAnimation(Z)", param -> {
+                        ModulePrefs.watchRemote();
+                        INSTANCE.loadSettings();
+                        if (!ModulePrefs.isModuleEnabled() || !INSTANCE.enabled) {
+                            return;
+                        }
+                        if (!(Boolean) param.args[0]) {
+                            return;
+                        }
+                        INSTANCE.scheduleUnlockFromForeground((Long) param.args[2]);
+                    }));
+            controllerHooked = true;
+            XLog.i("Hooked One UI Home unlock method (boolean variant): "
+                    + cls.getName()
+                    + "#"
+                    + m.getName());
+            return;
+        }
+        XLog.i("No unlock animation method found on " + cls.getName());
+    }
+
+    private void scheduleUnlockFromForeground(final long startDelayMs) {
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                View root = findHomeRoot();
+                if (root == null) {
+                    XLog.i("Unlock animation: home root not found");
+                    return;
+                }
+                startUnlockAnimation(root, 0L);
+            } catch (Throwable t) {
+                XLog.e("Unlock animation fallback failed", t);
+                // Never leave the home screen hidden if the fly-in cannot start.
+                resetRootIfPossible();
+            }
+        }, Math.max(0L, startDelayMs));
+    }
+
+    // Finds the launcher's content root (the view that holds the workspace, hotseat and search bar).
+    private View findHomeRoot() throws Exception {
+        Class<?> activityThread = Class.forName("android.app.ActivityThread");
+        Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
+        Field activitiesField = activityThread.getDeclaredField("mActivities");
+        activitiesField.setAccessible(true);
+        Map<?, ?> records = (Map<?, ?>) activitiesField.get(thread);
+        if (records == null) {
+            return null;
+        }
+        for (Object record : records.values()) {
+            Field activityField = record.getClass().getDeclaredField("activity");
+            activityField.setAccessible(true);
+            Activity activity = (Activity) activityField.get(record);
+            if (activity == null || activity.getWindow() == null || activity.isFinishing()) {
+                continue;
+            }
+            View content = activity.findViewById(android.R.id.content);
+            if (content instanceof ViewGroup && ((ViewGroup) content).getChildCount() > 0) {
+                View rootChild = ((ViewGroup) content).getChildAt(0);
+                if (rootChild.isAttachedToWindow() && rootChild.getWidth() > 0) {
+                    return rootChild;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void resetRootIfPossible() {
+        try {
+            View root = findHomeRoot();
+            if (root != null) {
+                root.setAlpha(1.0f);
+                root.setScaleX(1.0f);
+                root.setScaleY(1.0f);
+            }
+        } catch (Throwable ignored) {
+            // Best effort only.
         }
     }
 
